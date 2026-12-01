@@ -55,13 +55,14 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        # ~/.cargo/bin is restored from cache; skip reinstall when present.
+        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
 
       - name: Run cargo audit
         run: cargo audit
 
       - name: Install sqlx-cli
-        run: cargo install sqlx-cli --no-default-features --features postgres,rustls
+        run: command -v cargo-sqlx >/dev/null || cargo install sqlx-cli --no-default-features --features postgres,rustls
 
       - name: Run migrations
         env:

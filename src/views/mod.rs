@@ -1,4 +1,5 @@
 use axum::{
+    extract::State,
     http::{self, Request, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -24,7 +25,11 @@ pub mod users;
 
 pub type Database = Extension<PgPool>;
 
-async fn auth(req: Request<axum::body::Body>, next: Next) -> Result<Response, StatusCode> {
+async fn auth(
+    State(api_key): State<&'static str>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
     let auth_header = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -40,7 +45,7 @@ async fn auth(req: Request<axum::body::Body>, next: Next) -> Result<Response, St
         .strip_prefix("Bearer ")
         .unwrap_or(auth_header)
         .as_bytes();
-    let expected_key = CONFIG.api_key.as_bytes();
+    let expected_key = api_key.as_bytes();
 
     if provided_key.len() != expected_key.len() || provided_key.ct_eq(expected_key).unwrap_u8() != 1
     {
@@ -68,7 +73,10 @@ async fn ready_check(db: Database) -> StatusCode {
 }
 
 pub async fn get_router() -> Router {
-    let client = get_postgres_pool().await;
+    build_router(get_postgres_pool().await, &CONFIG.api_key)
+}
+
+fn build_router(client: PgPool, api_key: &'static str) -> Router {
     let ready_client = client.clone();
 
     let (prometheus_layer, metric_handle) = PrometheusMetricLayer::pair();
@@ -77,13 +85,13 @@ pub async fn get_router() -> Router {
         .nest("/users/", users::get_router())
         .nest("/languages/", languages::get_router())
         .nest("/donate_notifications/", donate_notifications::get_router())
-        .layer(middleware::from_fn(auth))
+        .layer(middleware::from_fn_with_state(api_key, auth))
         .layer(Extension(client))
         .layer(prometheus_layer);
 
     let metric_router = Router::new()
         .route("/metrics", get(|| async move { metric_handle.render() }))
-        .layer(middleware::from_fn(auth));
+        .layer(middleware::from_fn_with_state(api_key, auth));
 
     let health_router = Router::new()
         .route("/health", get(health_check))
@@ -108,4 +116,57 @@ pub async fn get_router() -> Router {
         .merge(traced_router)
         .merge(health_router)
         .layer(CatchPanicLayer::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn metrics_exports_http_request_counter() {
+        // This is the only test that builds the router and installs the recorder.
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://test:test@localhost:1/test")
+            .unwrap();
+        let app = build_router(pool, "test-key");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/languages/en")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Auth rejects the instrumented request before any Postgres I/O.
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(http::header::AUTHORIZATION, "Bearer test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let metrics = std::str::from_utf8(&body).unwrap();
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line.starts_with("axum_http_requests_total{")
+                    && line.contains("endpoint=\"/languages/{code}\"")
+                    && line.contains("method=\"GET\"")
+                    && line.contains("status=\"401\"")
+                    && line.ends_with("} 1")),
+            "missing HTTP request counter in:\n{metrics}"
+        );
+    }
 }
